@@ -14,6 +14,7 @@
 #include "app.h"
 #include "gfx.h"
 #include "kline.h"
+#include "ecu_manager.h"
 #include "models.h"
 
 #define TOUCH_CS   33
@@ -29,6 +30,7 @@ static SPIClass touchSpi(VSPI);
 static XPT2046_Touchscreen ts(TOUCH_CS, TOUCH_IRQ);
 static Preferences prefs;
 static HondaKLine kline;
+static EcuManager ecuManager;
 static WebServer *server = nullptr;
 
 uint32_t nowMs() { return millis(); }
@@ -368,7 +370,7 @@ void setup() {
   touchSpi.begin(TOUCH_CLK, TOUCH_MISO, TOUCH_MOSI, TOUCH_CS);
   ts.begin(touchSpi);
   ts.setRotation(1);
-  kline.begin(app.set.invTx);
+  kline.begin(app.set.invTx);ecuManager.begin(kline);
   if (storage.beginLittleFS(false)) {
     fs::File f = LittleFS.open(LOGO_FILE, "r");
     app.hasLogo = f && f.size() == LOGO_BYTES;
