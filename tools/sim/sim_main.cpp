@@ -17,7 +17,13 @@ void actApplyInvert() {}
 void actApplyInvTx() {}
 void actSaveSettings() {}
 void actSaveStats() {}
+void actSaveCal() {}
 void actShowLogo() {}
+void actSdInit() {}
+void actSdLogToggle() {}
+void actSdListFw() {}
+void actSdFlash(int) {}
+void actConnectEcu() {}
 
 static void save(const char *name) {
   char p[128]; snprintf(p, sizeof(p), "%s/%s.ppm", getenv("OUT") ? getenv("OUT") : ".", name);
@@ -54,11 +60,26 @@ int main() {
   uint8_t fr[] = {0x02,0x1A,0x71,0x11,0x05,0xF0,0x18,0x00,0x62,0x57,0xEF,0x10,0x91,0x63,0xFF,0xFF,0x8A,0x00,0x00,0x00,0x80,0x63,0x1A,0x51,0xDA};
   memcpy(app.rawFrame, fr, sizeof(fr)); app.rawLen = sizeof(fr); strcpy(app.rawMsg, "สำเร็จ 20 ไบต์");
   shot(SCR_RAW, "08_raw");
-  for (int t = 0; t < 3; t++) { app.setTab = t; char n[16]; snprintf(n, sizeof(n), "09_set%d", t); shot(SCR_SET, n); }
+  for (int t = 0; t < 4; t++) { app.setTab = t; char n[16]; snprintf(n, sizeof(n), "09_set%d", t); shot(SCR_SET, n); }
   shot(SCR_OTA, "10_ota");
   app.set.model = 7; strcpy(app.ecmId, "01 02 32 0F 01"); app.setTab = 1; shot(SCR_SET, "13_set_ecu_model");
   for (int g = 0; g < 3; g++) { app.modelGroup = g; app.modelPage = g == 1 ? 1 : 0; char n[20]; snprintf(n, sizeof(n), "14_model%d", g); shot(SCR_MODEL, n); }
   app.set.maxRpm = 14000; e.rpm = 11250; shot(SCR_GAUGE, "11_gauge_14k"); app.set.maxRpm = 10000;
   e.valid = false; app.link = LINK_NONE; shot(SCR_GAUGE, "12_gauge_noecu");
+  // SD card tab + firmware picker
+  app.sdReady = true; app.sdSizeMB = 32; app.setTab = 3; app.sdMsg[0] = 0;
+  shot(SCR_SET, "15_set_sd");
+  app.logging = true; strcpy(app.logName, "log000.csv"); app.logRows = 1842;
+  shot(SCR_SET, "16_set_sd_rec"); app.logging = false;
+  app.sdFileCount = 1;
+  strcpy(app.sdFiles[0], "honda-gauge-ili9341-ota.bin");
+  shot(SCR_SDFW, "17_sdfw");
+  app.flashArmed = 0; app.flashArmedMs = simNow;
+  shot(SCR_SDFW, "17b_sdfw_armed");
+  app.calStep = 0; shot(SCR_CALIB, "18_calib_1");
+  app.calStep = 1; shot(SCR_CALIB, "18_calib_2");
+  app.calStep = 2; shot(SCR_CALIB, "18_calib_3");
+  // show the display tab with the new calibrate entry
+  app.setTab = 0; shot(SCR_SET, "19_set_display");
   return 0;
 }

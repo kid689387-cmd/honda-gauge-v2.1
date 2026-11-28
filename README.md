@@ -1,4 +1,4 @@
-# อู่ช่างวัตร ฟรีดอม — Honda K-Line Smart Gauge
+# อู่ช่างวัตร ฟรีดอม — HONDA GAUGE V3.0 SD Edition
 
 สมาร์ทเกจสำหรับมอเตอร์ไซค์ Honda หัวฉีดที่ใช้สาย K-Line บนบอร์ด ESP32-2432S028 (CYD จอ 2.8")
 อ่านค่าเซนเซอร์สด อ่านโค้ดเสีย และลบโค้ด
@@ -11,7 +11,7 @@
 | `honda-gauge-st7789-full.bin` | ใช้แทนตัวบน ถ้าจอขาวหรือสีเพี้ยน |
 | `...-ota.bin` | อัปเดตผ่าน WiFi จากเมนู SET → WIFI UPDATE |
 
-## หน้าจอ (v0.3)
+## หน้าจอ (V3.0)
 
 แตะหน้าเกจเพื่อเปิดเมนู มี 8 หน้า
 
@@ -24,7 +24,7 @@
 - **K-LINE** อ่านตารางข้อมูลดิบจาก ECU
 - **ตั้งค่า** ความสว่าง โหมดกลางวัน/กลางคืน รอบสูงสุดของเกจ กลับสี/ทัช โหมดสาธิต TX กลับขั้ว อัปเดต WiFi
 
-## ECU TOOL (v0.6)
+## ECU TOOL (V3.0)
 
 เมนู → ปุ่มเขียว **ECU TOOL** (ธีมดำ-เขียวนีออน) เป้าหมายแรก Wave 110i กล่อง K1M
 
@@ -68,27 +68,21 @@
 (18px) ด้วย `tools/make_font.py` ส่วน `src/thai_shape.cpp` จัดตำแหน่งวรรณยุกต์ไม่ให้ซ้อนสระ
 
 
-## HONDA ECU TOOL V2.1 — Storage foundation
+## MicroSD and firmware update safety
 
-- เพิ่ม `storage_manager.cpp/.h` สำหรับจัดการไฟล์บน LittleFS และ SD (SPI)
-- LittleFS เริ่มต้นด้วย `formatOnFail=false` เพื่อไม่ฟอร์แมตข้อมูลผู้ใช้โดยอัตโนมัติ
-- มีฟังก์ชันเขียน/อ่าน/คัดลอก/ตรวจ CRC32 และ self-test แบบไม่แตะ ECU
-- `beginSD()` ต้องเรียกจากโค้ดหลังยืนยัน pin map และ SPI bus ที่ว่างจริงแล้วเท่านั้น
-- บอร์ด CYD รุ่นนี้ใช้ SPI แยกสำหรับจอและทัชอยู่แล้ว ห้ามเดาขา SD หรือใช้ bus ซ้ำโดยไม่ตรวจวงจร/บอร์ดจริง
-- V2.1 ยังไม่มีคำสั่ง ECU WRITE/FLASH และไม่มีการส่งข้อมูลเขียนไปยัง ECU
+- The SD tab mounts the CYD microSD card on VSPI (SCK=18, MISO=19, MOSI=23, CS=5).
+- Use a FAT32-formatted microSD card and place the matching OTA file in the card root. CSV logging is written to `logNNN.csv` in the card root. The logger is stopped and flushed before an SD remount or OTA operation.
+- The SD firmware picker accepts only the panel-specific application image `honda-gauge-<panel>-ota.bin` (for example, `honda-gauge-ili9341-ota.bin`).
+- Do not place or select `*-full.bin` for an in-device SD/Wi-Fi update. A full image is a merged bootloader + partition table + app image and is intended for first-time USB flashing at address `0x0`.
+- The SD updater checks the OTA filename for the compiled panel, ESP image magic (`0xE9`), and application partition size before calling `Update`. It does not write to a motorcycle ECU.
+- A successful GitHub build does not replace testing the physical SD wiring, card format, and board revision.
 
-### ทดสอบบน Android ด้วย PlatformIO
 
-1. แตก ZIP ลงโฟลเดอร์โปรเจกต์ใน Termux หรือเปิดผ่าน VS Code/PlatformIO ที่รองรับ
-2. ตรวจ `platformio.ini` ให้ตรงกับจอที่ใช้งาน: `ili9341` หรือ `st7789`
-3. รัน `pio run -e ili9341` เพื่อคอมไพล์รุ่น ILI9341
-4. รัน `pio run -e st7789` เพื่อคอมไพล์รุ่น ST7789
-5. เปิด Serial Monitor ที่ 115200 baud แล้วทดสอบบูต/หน้าจอ/ทัชเดิม
-6. ทดสอบ Storage self-test ได้โดยเรียก `storage.selfTest(LittleFS, crc)` หลัง `storage.beginLittleFS(false)` สำเร็จ
-7. อย่าเปิดใช้งาน SD จนกว่าจะยืนยันขา CS/SCK/MISO/MOSI และ bus ที่ไม่ชนกับจอ/ทัช
+## MicroSD and firmware update safety
 
-### ข้อควรระวังการเก็บข้อมูล
-
-- ห้ามใช้ `LittleFS.begin(true)` ในการบูตปกติ เพราะอาจฟอร์แมตข้อมูลเมื่อ mount ไม่สำเร็จ
-- ก่อนทดลองกับไฟล์จริง ให้ทดสอบด้วยไฟล์ตัวอย่างและตรวจขนาด/CRC32 ก่อนเสมอ
-- ไฟล์สำรองเป็นเพียงไฟล์ข้อมูล ไม่ได้แปลว่าเป็นไฟล์ที่เข้ากันได้กับ ECU รุ่นใดรุ่นหนึ่ง
+- The SD tab mounts the CYD microSD card on VSPI (SCK=18, MISO=19, MOSI=23, CS=5).
+- Use a FAT32-formatted microSD card and place the matching OTA file in the card root. CSV logging is written to `logNNN.csv` in the card root. The logger is stopped and flushed before an SD remount or OTA operation.
+- The SD and Wi-Fi update handlers accept only the panel-specific application image `honda-gauge-<panel>-ota.bin` (for example, `honda-gauge-ili9341-ota.bin`).
+- Do not use `*-full.bin` for an in-device SD/Wi-Fi update. A full image is a merged bootloader + partition table + app image and is intended for first-time USB flashing at address `0x0`.
+- The in-device updater checks the filename, ESP image magic (`0xE9`), and app partition capacity (SD path) before writing. It does not write to a motorcycle ECU.
+- A successful GitHub build does not replace testing the physical SD wiring, card format, and board revision.

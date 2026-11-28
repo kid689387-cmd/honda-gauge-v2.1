@@ -3,34 +3,39 @@
 // statistics storage and WiFi update. Screens live in screens.cpp.
 #include <Arduino.h>
 #include <SPI.h>
+#include <strings.h>   // strcasecmp
 #include <TFT_eSPI.h>
-#include <XPT2046_Touchscreen.h>
 #include <Preferences.h>
 #include <WiFi.h>
 #include <WebServer.h>
 #include <Update.h>
 #include <LittleFS.h>
-#include "storage_manager.h"
+#include <FS.h>
+#include <SD.h>
 #include "app.h"
 #include "gfx.h"
 #include "kline.h"
-#include "ecu_manager.h"
 #include "models.h"
+#include "touch.h"
 
-#define TOUCH_CS   33
-#define TOUCH_IRQ  36
-#define TOUCH_MOSI 32
-#define TOUCH_MISO 39
-#define TOUCH_CLK  25
 #define BL_CH      0
+
+#ifndef PANEL_NAME
+#define PANEL_NAME "UNKNOWN"
+#endif
+
+// microSD on the CYD: hardware VSPI, default pins. The touch panel used to
+// own VSPI, so it was moved to software SPI (touch.cpp) to free the bus.
+#define SD_SCK   18
+#define SD_MISO  19
+#define SD_MOSI  23
+#define SD_CS     5
 
 TFT_eSPI tft;
 App app;
-static SPIClass touchSpi(VSPI);
-static XPT2046_Touchscreen ts(TOUCH_CS, TOUCH_IRQ);
+static SPIClass sdSpi(VSPI);
 static Preferences prefs;
 static HondaKLine kline;
-static EcuManager ecuManager;
 static WebServer *server = nullptr;
 
 uint32_t nowMs() { return millis(); }
@@ -57,6 +62,23 @@ static void loadAll() {
   t.engineSec = prefs.getULong("engSec", 0);
   t.oilSec    = prefs.getULong("oilSec", 0);
   t.starts    = prefs.getULong("starts", 0);
+  app.calDone  = prefs.getBool("calDone", false);
+  app.calHoriz = prefs.getBool("calHor", true);
+  app.calHx0   = prefs.getInt("calHx0", 200);
+  app.calHx1   = prefs.getInt("calHx1", 3700);
+  app.calVy0   = prefs.getInt("calVy0", 240);
+  app.calVy1   = prefs.getInt("calVy1", 3800);
+  prefs.end();
+}
+
+void actSaveCal() {
+  prefs.begin("gauge", false);
+  prefs.putBool("calDone", app.calDone);
+  prefs.putBool("calHor", app.calHoriz);
+  prefs.putInt("calHx0", app.calHx0);
+  prefs.putInt("calHx1", app.calHx1);
+  prefs.putInt("calVy0", app.calVy0);
+  prefs.putInt("calVy1", app.calVy1);
   prefs.end();
 }
 
@@ -156,6 +178,229 @@ void actReadRaw() {
 #define LOGO_FILE  "/logo.raw"
 #define LOGO_BYTES (320 * 240 * 2)
 
+// ---------------------------------------------------------------- SD card
+// Card lives on VSPI (18/19/23/5). Touch was moved to software SPI so the two
+// no longer fight over the bus.
+static fs::File logFile;
+
+static void streamLogo(fs::File &f) {
+  static uint16_t row[320];
+  tft.setSwapBytes(true);
+  for (int y = 0; y < 240; y++) {
+    f.read((uint8_t *)row, sizeof(row));
+    tft.pushImage(0, y, 320, 1, row);
+  }
+  tft.setSwapBytes(false);
+}
+
+static bool sdHasLogo() {
+  if (!app.sdReady) return false;
+  fs::File f = SD.open("/logo.raw", FILE_READ);
+  bool ok = f && f.size() == LOGO_BYTES;
+  if (f) f.close();
+  return ok;
+}
+
+static bool sdShowLogo() {         // draw /logo.raw from the card, if valid
+  if (!app.sdReady) return false;
+  fs::File f = SD.open("/logo.raw", FILE_READ);
+  if (!f || f.size() != LOGO_BYTES) { if (f) f.close(); return false; }
+  streamLogo(f);
+  f.close();
+  return true;
+}
+
+void actSdInit() {
+  // Close an active log before unmounting the card.
+  if (app.logging) {
+    if (logFile) { logFile.flush(); logFile.close(); }
+    app.logging = false;
+  }
+  if (app.sdReady) {
+    SD.end();
+    sdSpi.end();
+  }
+  app.sdReady = false;
+  app.sdSizeMB = 0;
+  app.sdFileCount = -2;
+  sdSpi.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
+  if (!SD.begin(SD_CS, sdSpi, 10000000)) {
+    sdSpi.end();
+    strcpy(app.sdMsg, "ไม่พบการ์ด / ตรวจสาย SD");
+    return;
+  }
+  if (SD.cardType() == CARD_NONE) {
+    SD.end();
+    sdSpi.end();
+    strcpy(app.sdMsg, "ไม่พบการ์ด");
+    return;
+  }
+  app.sdReady = true;
+  uint64_t mb = SD.cardSize() / (1024ULL * 1024ULL);
+  app.sdSizeMB = (uint16_t)(mb > 65535ULL ? 65535ULL : mb);
+  snprintf(app.sdMsg, sizeof(app.sdMsg), "พร้อม %u MB", app.sdSizeMB);
+}
+
+// Only list the app-only OTA image built for this display. A merged
+// *-full.bin contains bootloader/partition data and MUST NOT be passed to
+// Arduino Update (which writes only the application OTA partition).
+void actSdListFw() {
+  app.sdFileCount = -1;
+  for (int i = 0; i < 8; ++i) app.sdFiles[i][0] = '\0';
+  if (!app.sdReady) { strcpy(app.sdMsg, "ไม่พบการ์ด"); return; }
+
+  char expected[48];
+  snprintf(expected, sizeof(expected), "honda-gauge-%s-ota.bin", PANEL_NAME);
+  fs::File dir = SD.open("/");
+  if (!dir || !dir.isDirectory()) {
+    if (dir) dir.close();
+    strcpy(app.sdMsg, "เปิดโฟลเดอร์ SD ไม่ได้");
+    return;
+  }
+  int n = 0;
+  for (fs::File e = dir.openNextFile(); e && n < 8; e = dir.openNextFile()) {
+    if (!e.isDirectory()) {
+      const char *nm = e.name();
+      const char *slash = strrchr(nm, '/');
+      if (slash) nm = slash + 1;
+      if (strcasecmp(nm, expected) == 0) {
+        strlcpy(app.sdFiles[n], nm, sizeof(app.sdFiles[n]));
+        ++n;
+      }
+    }
+    e.close();
+  }
+  dir.close();
+  app.sdFileCount = n ? n : -1;
+  if (!n) snprintf(app.sdMsg, sizeof(app.sdMsg), "ไม่พบ %s", expected);
+  else snprintf(app.sdMsg, sizeof(app.sdMsg), "พบ OTA สำหรับ %s", PANEL_NAME);
+}
+
+void actSdLogToggle() {
+  if (app.logging) {
+    if (logFile) { logFile.flush(); logFile.close(); }
+    app.logging = false;
+    snprintf(app.sdMsg, sizeof(app.sdMsg), "หยุด log แล้ว (%lu แถว)", (unsigned long)app.logRows);
+    return;
+  }
+  if (!app.sdReady) { strcpy(app.sdMsg, "ใส่การ์ดก่อน"); return; }
+  char path[24];
+  int i = 0;
+  for (; i < 1000; ++i) {
+    snprintf(path, sizeof(path), "/log%03d.csv", i);
+    if (!SD.exists(path)) break;
+  }
+  if (i >= 1000) { strcpy(app.sdMsg, "ชื่อไฟล์ log เต็ม"); return; }
+  logFile = SD.open(path, FILE_WRITE);
+  if (!logFile) { strcpy(app.sdMsg, "เปิดไฟล์ไม่ได้"); return; }
+  if (logFile.println("ms,ecu_valid,rpm,tps_pct,ect_c,iat_c,map_kpa,speed,batt_v,inj_ms,ign_deg,o2_v,stft,ltft") == 0) {
+    logFile.close();
+    strcpy(app.sdMsg, "เขียนหัวตารางไม่ได้");
+    return;
+  }
+  app.logRows = 0;
+  app.logging = true;
+  strlcpy(app.logName, path + 1, sizeof(app.logName));
+  snprintf(app.sdMsg, sizeof(app.sdMsg), "บันทึกลง %s", app.logName);
+}
+
+static void sdLogRow() {
+  if (!app.logging || !logFile) return;
+  const EcuData &e = app.ecu;
+  char line[176];
+  int n = snprintf(line, sizeof(line),
+    "%lu,%u,%u,%.1f,%d,%d,%d,%d,%.2f,%.2f,%.1f,%.2f,%.3f,%.3f\n",
+    (unsigned long)millis(), e.valid ? 1U : 0U, e.rpm, e.tpsPct, e.ectC,
+    e.iatC, e.mapKpa, e.speedKmh, e.battV, e.injMs, e.ignDeg, e.o2V, e.stft, e.ltft);
+  if (n <= 0 || (size_t)n >= sizeof(line) || logFile.write((const uint8_t *)line, (size_t)n) != (size_t)n) {
+    logFile.flush();
+    logFile.close();
+    app.logging = false;
+    strcpy(app.sdMsg, "บันทึก SD ผิดพลาด หยุด log แล้ว");
+    return;
+  }
+  ++app.logRows;
+  if ((app.logRows & 0x0F) == 0) logFile.flush();
+}
+
+// Apply an app-only OTA image from SD. This intentionally rejects merged
+// full images: those require a bootloader/partition-aware USB flashing tool.
+void actSdFlash(int idx) {
+  if (!app.sdReady || idx < 0 || idx >= app.sdFileCount || idx >= 8) return;
+  if (app.logging) {
+    if (logFile) { logFile.flush(); logFile.close(); }
+    app.logging = false;
+  }
+
+  char expected[48];
+  snprintf(expected, sizeof(expected), "honda-gauge-%s-ota.bin", PANEL_NAME);
+  if (strcasecmp(app.sdFiles[idx], expected) != 0) {
+    strcpy(app.sdMsg, "ปฏิเสธไฟล์: ต้องเป็น OTA ของจอรุ่นนี้");
+    app.flashPct = -1;
+    return;
+  }
+
+  char path[48];
+  snprintf(path, sizeof(path), "/%s", app.sdFiles[idx]);
+  fs::File f = SD.open(path, FILE_READ);
+  if (!f) { strcpy(app.sdMsg, "เปิดไฟล์ไม่ได้"); app.flashPct = -1; return; }
+
+  const size_t total = f.size();
+  const size_t maxSize = Update.maxSketchSpace();
+  uint8_t magic = 0;
+  bool headerOk = f.read(&magic, 1) == 1 && magic == 0xE9;
+  f.seek(0);
+  if (!headerOk || total < 0x10000 || total > maxSize) {
+    f.close();
+    strcpy(app.sdMsg, "ไฟล์ OTA ไม่ถูกต้อง/ขนาดไม่รองรับ");
+    app.flashPct = -1;
+    return;
+  }
+  if (!Update.begin(total, U_FLASH)) {
+    f.close();
+    strcpy(app.sdMsg, "เริ่ม OTA ไม่ได้ / พื้นที่ไม่พอ");
+    app.flashPct = -1;
+    return;
+  }
+
+  tft.fillScreen(C_BG);
+  text("กำลังอัปเดต OTA", 160, 70, MC_DATUM, C_TEXT, C_BG, F_TH);
+  text("ห้ามดับไฟ / ถอดการ์ด", 160, 96, MC_DATUM, C_WARN, C_BG, F_TH);
+  uint8_t buf[2048];
+  size_t done = 0;
+  int lastPct = -1;
+  bool writeOk = true;
+  while (done < total) {
+    size_t want = total - done;
+    if (want > sizeof(buf)) want = sizeof(buf);
+    size_t got = f.read(buf, want);
+    if (got != want || Update.write(buf, got) != got) { writeOk = false; break; }
+    done += got;
+    int pct = (int)(done * 100 / total);
+    if (pct != lastPct) {
+      lastPct = pct; app.flashPct = pct;
+      tft.fillRect(40, 130, 240, 16, C_PANEL2);
+      tft.fillRect(40, 130, 240 * pct / 100, 16, C_OK);
+      char b[8]; snprintf(b, sizeof(b), "%d%%", pct);
+      text(b, 160, 162, MC_DATUM, C_TEXT, C_BG, F_S, 80);
+    }
+    yield();
+  }
+  f.close();
+  bool ok = writeOk && done == total && Update.end() && !Update.hasError();
+  app.flashPct = -1;
+  if (ok) {
+    text("สำเร็จ กำลังรีสตาร์ต...", 160, 196, MC_DATUM, C_OK, C_BG, F_TH);
+    delay(1200);
+    ESP.restart();
+  } else {
+    Update.abort();
+    strcpy(app.sdMsg, "OTA ไม่สำเร็จ ไฟล์เดิมยังไม่ถูกนำมาใช้");
+    text("ไม่สำเร็จ แตะเพื่อกลับ", 160, 196, MC_DATUM, C_BAD, C_BG, F_TH);
+    app.needFull = true;
+  }
+}
+
 static const char otaPage[] PROGMEM = R"HTML(<!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Gauge</title>
 <style>body{font-family:sans-serif;background:#0b1119;color:#e8eff6;margin:0;padding:16px}
@@ -191,17 +436,16 @@ document.getElementById('del').onclick=function(){fetch('/logo/delete',{method:'
 
 static fs::File logoUpload;
 static size_t logoBytes = 0;
+static bool otaUploadOk = false;
+static bool otaUploadStarted = false;
+static bool otaUploadHeaderChecked = false;
+static size_t otaUploadBytes = 0;
 
 void actShowLogo() {
+  if (sdShowLogo()) return;           // card takes priority
   fs::File f = LittleFS.open(LOGO_FILE, "r");
   if (!f || f.size() != LOGO_BYTES) { if (f) f.close(); return; }
-  static uint16_t row[320];
-  tft.setSwapBytes(true);
-  for (int y = 0; y < 240; y++) {
-    f.read((uint8_t *)row, sizeof(row));
-    tft.pushImage(0, y, 320, 1, row);
-  }
-  tft.setSwapBytes(false);
+  streamLogo(f);
   f.close();
 }
 
@@ -212,15 +456,54 @@ void actStartOta() {
   server->on("/", HTTP_GET, []() { server->send_P(200, "text/html; charset=utf-8", otaPage); });
   server->on("/update", HTTP_POST,
     []() {
-      server->send(200, "text/plain; charset=utf-8", Update.hasError() ? "ไม่สำเร็จ" : "สำเร็จ กำลังรีสตาร์ต...");
-      delay(500);
-      if (!Update.hasError()) ESP.restart();
+      bool ok = otaUploadOk && otaUploadStarted && !Update.hasError();
+      server->send(ok ? 200 : 400, "text/plain; charset=utf-8",
+                   ok ? "อัปเดตสำเร็จ กำลังรีสตาร์ต..." : "ปฏิเสธไฟล์: ใช้ OTA ของจอรุ่นนี้เท่านั้น");
+      if (ok) { delay(700); ESP.restart(); }
     },
     []() {
       HTTPUpload &up = server->upload();
-      if (up.status == UPLOAD_FILE_START) Update.begin(UPDATE_SIZE_UNKNOWN);
-      else if (up.status == UPLOAD_FILE_WRITE) Update.write(up.buf, up.currentSize);
-      else if (up.status == UPLOAD_FILE_END) Update.end(true);
+      if (up.status == UPLOAD_FILE_START) {
+        otaUploadOk = false;
+        otaUploadStarted = false;
+        otaUploadHeaderChecked = false;
+        otaUploadBytes = 0;
+#ifndef PANEL_NAME
+#define PANEL_NAME "UNKNOWN"
+#endif
+        char expected[48];
+        snprintf(expected, sizeof(expected), "honda-gauge-%s-ota.bin", PANEL_NAME);
+        if (strcasecmp(up.filename.c_str(), expected) == 0) {
+          otaUploadStarted = Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH);
+          otaUploadOk = otaUploadStarted;
+        }
+      } else if (up.status == UPLOAD_FILE_WRITE) {
+        if (!otaUploadOk || !otaUploadStarted) return;
+        if (!otaUploadHeaderChecked) {
+          otaUploadHeaderChecked = true;
+          if (up.currentSize == 0 || up.buf[0] != 0xE9) {
+            otaUploadOk = false;
+            Update.abort();
+            return;
+          }
+        }
+        size_t written = Update.write(up.buf, up.currentSize);
+        otaUploadBytes += written;
+        if (written != up.currentSize) {
+          otaUploadOk = false;
+          Update.abort();
+        }
+      } else if (up.status == UPLOAD_FILE_END) {
+        if (otaUploadOk && otaUploadStarted && otaUploadBytes > 0) {
+          otaUploadOk = Update.end();
+        } else if (otaUploadStarted) {
+          Update.abort();
+          otaUploadOk = false;
+        }
+      } else if (up.status == UPLOAD_FILE_ABORTED) {
+        if (otaUploadStarted) Update.abort();
+        otaUploadOk = false;
+      }
     });
   server->on("/logo", HTTP_POST,
     []() {
@@ -329,16 +612,58 @@ static void sampleHistory() {
 // ---------------------------------------------------------------- touch
 static bool getTouch(int &x, int &y) {
   static uint32_t lastMs = 0;
-  if (!ts.touched()) return false;
-  TS_Point p = ts.getPoint();
+  int ra, rb;                         // ra = 0x91 channel, rb = 0xD1 channel
+  if (!touchGetRaw(ra, rb)) return false;
   if (millis() - lastMs < 250) return false;
   lastMs = millis();
-  x = map(p.x, 200, 3700, 0, 320);
-  y = map(p.y, 240, 3800, 0, 240);
-  if (app.set.flipTouch) { x = 320 - x; y = 240 - y; }
+  if (app.calDone) {
+    int h = app.calHoriz ? ra : rb;   // horizontal-axis channel
+    int v = app.calHoriz ? rb : ra;   // vertical-axis channel
+    x = map(h, app.calHx0, app.calHx1, 16, 303);
+    y = map(v, app.calVy0, app.calVy1, 16, 223);
+  } else {
+    x = map(ra, 200, 3700, 0, 320);   // rough default until calibrated
+    y = map(rb, 240, 3800, 0, 240);
+    if (app.set.flipTouch) { x = 320 - x; y = 240 - y; }
+  }
   x = constrain(x, 0, 319);
   y = constrain(y, 0, 239);
   return true;
+}
+
+// ---- touch calibration: tap 3 corners, derive axis order + scale ----------
+static void computeCal() {
+  int dA = abs(app.calA[1] - app.calA[0]);   // a-channel change TL->TR (horizontal)
+  int dB = abs(app.calB[1] - app.calB[0]);   // b-channel change TL->TR
+  app.calHoriz = (dA >= dB);                 // whichever moves more is horizontal
+  if (app.calHoriz) {
+    app.calHx0 = app.calA[0]; app.calHx1 = app.calA[1];   // a at x=16, x=303
+    app.calVy0 = app.calB[0]; app.calVy1 = app.calB[2];   // b at y=16, y=223
+  } else {
+    app.calHx0 = app.calB[0]; app.calHx1 = app.calB[1];
+    app.calVy0 = app.calA[0]; app.calVy1 = app.calA[2];
+  }
+  if (app.calHx1 == app.calHx0) app.calHx1 += 1;          // guard map() divide-by-zero
+  if (app.calVy1 == app.calVy0) app.calVy1 += 1;
+}
+
+static void handleCalib() {
+  static uint32_t lastTap = 0;
+  int ra, rb;
+  if (!touchGetRaw(ra, rb)) return;
+  if (millis() - lastTap < 600) return;       // debounce between corners
+  lastTap = millis();
+  app.calA[app.calStep] = ra;
+  app.calB[app.calStep] = rb;
+  app.calStep++;
+  if (app.calStep >= 3) {
+    computeCal();
+    app.calDone = true;
+    actSaveCal();
+    app.calStep = 0;
+    app.screen = SCR_SET; app.setTab = 0;
+  }
+  app.needFull = true;                         // draw next crosshair, or the settings page
 }
 
 // ---------------------------------------------------------------- main
@@ -367,18 +692,20 @@ void setup() {
   ledcSetup(BL_CH, 5000, 8);
   ledcAttachPin(TFT_BL, BL_CH);
   actApplyBrightness();
-  touchSpi.begin(TOUCH_CLK, TOUCH_MISO, TOUCH_MOSI, TOUCH_CS);
-  ts.begin(touchSpi);
-  ts.setRotation(1);
-  kline.begin(app.set.invTx);ecuManager.begin(kline);
-  if (storage.beginLittleFS(false)) {
+  touchBegin();
+  kline.begin(app.set.invTx);
+  actSdInit();                       // mount the card (VSPI) if present
+  bool liteLogo = false;
+  if (LittleFS.begin(true)) {
     fs::File f = LittleFS.open(LOGO_FILE, "r");
-    app.hasLogo = f && f.size() == LOGO_BYTES;
+    liteLogo = f && f.size() == LOGO_BYTES;
     if (f) f.close();
   }
+  app.hasLogo = liteLogo || sdHasLogo();
   if (app.hasLogo && app.set.showLogo) { actShowLogo(); delay(2500); }
   else { splash(); delay(1500); }
   app.link = app.set.demo ? LINK_DEMO : LINK_NONE;
+  if (!app.calDone) { app.screen = SCR_CALIB; app.calStep = 0; }   // first run: calibrate touch
   app.needFull = true;
 }
 
@@ -390,6 +717,11 @@ void loop() {
     if (getTouch(x, y) && x > 90 && x < 230 && y > 190) ESP.restart();
     return;
   }
+  if (app.screen == SCR_CALIB) {
+    if (app.needFull) { app.needFull = false; uiDrawFull(); }
+    handleCalib();                     // reads raw touch, advances corners
+    return;
+  }
 
   static uint32_t lastPoll = 0;
   if (millis() - lastPoll > (app.set.demo ? 80 : 100)) {
@@ -397,6 +729,10 @@ void loop() {
     pollEcu();
     trackStats();
     sampleHistory();
+    if (app.logging && app.ecu.valid && !app.set.demo) {
+      static uint32_t lastLog = 0;
+      if (millis() - lastLog >= 200) { lastLog = millis(); sdLogRow(); }  // ~5 Hz
+    }
     if (!app.needFull && millis() > app.holdUntil) uiUpdate();
   }
 
